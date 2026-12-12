@@ -17,6 +17,20 @@ from curiosity_rl.dreamerv3.nets import sample_straight_through
 from curiosity_rl.mario.env import ACTIONS, IMAGE_SIZE
 
 
+def select_device(device: str | torch.device | None = None) -> torch.device:
+    """MPS on Apple Silicon, CUDA on NVIDIA, otherwise CPU.
+
+    An explicit device overrides detection so tests can force CPU.
+    """
+    if device is not None:
+        return torch.device(device)
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
 def twohot_targets(values: torch.Tensor, bins: torch.Tensor) -> torch.Tensor:
     """Soft two-hot encoding of `values` onto `bins` (DreamerV3)."""
     bins = bins.to(device=values.device, dtype=torch.float32)
@@ -66,7 +80,7 @@ class CuriosityLearner:
         lam: float = 0.95,
         entropy: float = 1e-2,
         reward_scale: float = 10.0,
-        device: str | torch.device = "cpu",
+        device: str | torch.device | None = None,
     ):
         self.config = config or Config.small()
         self.horizon = horizon
@@ -74,7 +88,7 @@ class CuriosityLearner:
         self.lam = lam
         self.entropy = entropy
         self.reward_scale = reward_scale
-        self.device = torch.device(device)
+        self.device = select_device(device)
         self.obs_space = {
             "image": Space(shape=(IMAGE_SIZE, IMAGE_SIZE, 3), dtype="uint8", low=0, high=255)
         }
