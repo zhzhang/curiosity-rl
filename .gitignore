@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# NES cartridges stay on disk. Do not commit ROM bytes.
+*.nes
+*.NES
+*.fds
+.mesen/
