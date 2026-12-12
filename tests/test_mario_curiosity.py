@@ -9,7 +9,7 @@ import torch
 from curiosity_rl.dreamerv3.config import Config
 from curiosity_rl.mario.bootstrap import write_solid_rom
 from curiosity_rl.mario.env import find_library
-from curiosity_rl.mario.learner import CuriosityLearner, twohot_targets
+from curiosity_rl.mario.learner import CuriosityLearner, select_device, twohot_targets
 from curiosity_rl.mario.replay import Replay
 
 
@@ -20,8 +20,24 @@ def test_twohot_endpoints_are_one_hot():
     assert torch.allclose(target[1], torch.tensor([0.0, 0.0, 0.0, 0.0, 1.0]))
 
 
+def test_select_device_prefers_mps_then_cuda_then_cpu(monkeypatch):
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert select_device() == torch.device("mps")
+    # An explicit device wins even when a GPU is present.
+    assert select_device("cpu") == torch.device("cpu")
+
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+    assert select_device() == torch.device("cuda")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert select_device() == torch.device("cpu")
+
+
 def test_learner_update_is_finite():
-    learner = CuriosityLearner(Config.small(), horizon=2)
+    learner = CuriosityLearner(Config.small(), horizon=2, device="cpu")
+    assert learner.device == torch.device("cpu")
+    assert next(learner.agent.parameters()).device.type == "cpu"
     image = torch.randint(0, 256, (2, 4, 64, 64, 3), dtype=torch.uint8)
     batch = {
         "image": image,
@@ -71,7 +87,7 @@ def test_env_step_and_learner_update(tmp_path):
 
     replay = Replay()
     replay.add(obs, 0, True, False)
-    learner = CuriosityLearner(Config.small(), horizon=2)
+    learner = CuriosityLearner(Config.small(), horizon=2, device="cpu")
     metrics = learner.update(replay.sample(2, 2))
     assert np.isfinite(metrics["loss"])
     assert np.isfinite(metrics["recon"])

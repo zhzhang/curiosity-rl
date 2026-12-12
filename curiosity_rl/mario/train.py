@@ -4,9 +4,15 @@ The process does not stop after a fixed episode. It keeps playing, stores
 frames, and updates the DreamerV3 agent. The policy's reward is the world
 model's image reconstruction error.
 
-Start (after `sh scripts/build_mesen.sh` and with a ROM in the repo or `--rom`):
+Sync the PyTorch wheel for this machine, then start (after
+`sh scripts/build_mesen.sh` and with a ROM in the repo or `--rom`):
 
+    uv sync
     uv run python -m curiosity_rl.mario.train
+
+`uv sync` installs the default macOS wheel (Metal), the CUDA wheel on Linux,
+and the CPU wheel on any other platform. Training uses MPS, then CUDA, then
+CPU. `--device cpu` forces CPU.
 
 Watch gameplay and the reconstruction loss at the URL the process prints,
 which is http://127.0.0.1:8765/ unless `--port` is set.
@@ -18,13 +24,16 @@ import argparse
 
 from curiosity_rl.dreamerv3.config import Config
 from curiosity_rl.mario.env import MarioEnv, find_rom
-from curiosity_rl.mario.learner import CuriosityLearner
+from curiosity_rl.mario.learner import CuriosityLearner, select_device
 from curiosity_rl.mario.replay import Replay
 from curiosity_rl.mario.viewer import Viewer
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("--rom", type=str, default=None, help="path to a NES ROM")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-viewer", action="store_true")
@@ -35,6 +44,11 @@ def main() -> None:
     parser.add_argument("--horizon", type=int, default=8)
     parser.add_argument("--train-every", type=int, default=8)
     parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument(
+        "--device",
+        default=None,
+        help="torch device override (default: mps, then cuda, then cpu)",
+    )
     parser.add_argument("--max-steps", type=int, default=None, help="stop after this many env steps (default: run forever)")
     parser.add_argument("--max-updates", type=int, default=None)
     args = parser.parse_args()
@@ -48,7 +62,8 @@ def main() -> None:
 
     config = Config.small() if args.small else Config.size("1m")
     env = MarioEnv(rom, frame_skip=args.frame_skip)
-    learner = CuriosityLearner(config, lr=args.lr, horizon=args.horizon)
+    device = select_device(args.device)
+    learner = CuriosityLearner(config, lr=args.lr, horizon=args.horizon, device=device)
     replay = Replay()
     viewer = None
     if not args.no_viewer:
@@ -56,6 +71,7 @@ def main() -> None:
         viewer.start()
         print(f"viewer {viewer.url}", flush=True)
     print(f"rom {rom}", flush=True)
+    print(f"device {learner.device}", flush=True)
     print("training continuously; Ctrl-C stops", flush=True)
 
     obs = env.reset()
