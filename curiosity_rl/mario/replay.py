@@ -11,6 +11,8 @@ from collections import deque
 import numpy as np
 import torch
 
+from curiosity_rl.mario.env import policy_bits
+
 
 class Replay:
     def __init__(self, capacity: int = 20_000, seed: int = 0):
@@ -18,12 +20,20 @@ class Replay:
             raise ValueError("capacity must be positive")
         self.capacity = capacity
         self.episodes: deque[list[dict]] = deque()
-        self._current: list[dict] = []
+        self._open: dict[int, list[dict]] = {}
         self.steps = 0
         self._rng = np.random.default_rng(seed)
 
-    def add(self, image: np.ndarray, prev_action: int, is_first: bool, is_terminal: bool) -> None:
-        self._current.append(
+    def add(
+        self,
+        image: np.ndarray,
+        prev_action: int,
+        is_first: bool,
+        is_terminal: bool,
+        stream: int = 0,
+    ) -> None:
+        """Append one transition. `stream` keeps parallel episodes apart."""
+        self._open.setdefault(stream, []).append(
             {
                 "image": np.ascontiguousarray(image, dtype=np.uint8),
                 "prev_action": int(prev_action),
@@ -34,25 +44,34 @@ class Replay:
         self.steps += 1
         self._trim()
 
-    def end_episode(self) -> None:
-        if self._current:
-            self.episodes.append(self._current)
-            self._current = []
+    def end_episode(self, stream: int = 0) -> None:
+        episode = self._open.pop(stream, None)
+        if episode:
+            self.episodes.append(episode)
         self._trim()
 
     def _trim(self) -> None:
         while self.steps > self.capacity and self.episodes:
             dropped = self.episodes.popleft()
             self.steps -= len(dropped)
-        if self.steps > self.capacity and not self.episodes and len(self._current) > self.capacity:
-            extra = len(self._current) - self.capacity
-            del self._current[:extra]
-            self.steps = len(self._current)
+        while self.steps > self.capacity and self._open:
+            stream = max(self._open, key=lambda key: len(self._open[key]))
+            episode = self._open[stream]
+            if not episode:
+                del self._open[stream]
+                continue
+            extra = self.steps - self.capacity
+            drop = min(extra, len(episode))
+            del episode[:drop]
+            self.steps -= drop
+            if not episode:
+                del self._open[stream]
 
     def _pool(self) -> list[list[dict]]:
         pool = list(self.episodes)
-        if self._current:
-            pool.append(self._current)
+        for episode in self._open.values():
+            if episode:
+                pool.append(episode)
         return pool
 
     def sample(self, batch: int, length: int) -> dict[str, torch.Tensor]:
@@ -73,12 +92,12 @@ class Replay:
             else:
                 window = [episode[min(i, len(episode) - 1)] for i in range(length)]
             images.append(np.stack([step["image"] for step in window]))
-            prevs.append([step["prev_action"] for step in window])
+            prevs.append(np.stack([policy_bits(step["prev_action"]) for step in window]))
             firsts.append([step["is_first"] for step in window])
             terminals.append([step["is_terminal"] for step in window])
         return {
             "image": torch.from_numpy(np.stack(images)),
-            "prev_action": torch.tensor(prevs, dtype=torch.long),
+            "prev_action": torch.from_numpy(np.stack(prevs)),
             "is_first": torch.tensor(firsts, dtype=torch.bool),
             "is_terminal": torch.tensor(terminals, dtype=torch.bool),
         }

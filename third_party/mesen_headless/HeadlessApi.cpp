@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Headless step/framebuffer API compiled into MesenCE's MesenCore.so.
-// Copied into InteropDLL by scripts/build_mesen.sh. The NES core polls
-// controllers once per frame; this provider supplies port-1 buttons and
-// copies the PPU frame out as RGB without a window.
+// Headless step/framebuffer API compiled into MesenCE's shared core.
+// Copied into InteropDLL by scripts/build_mesen.sh.
+//
+// Each HeadlessCreate call returns an opaque console. RunFrame polls the
+// controller once, from the report last stored on that console, and returns.
+// Callers latch buttons, step every console, then choose the next reports.
 
 #include "pch.h"
 #include "Common.h"
@@ -52,10 +54,12 @@ public:
 	}
 };
 
-std::unique_ptr<Emulator> _emu;
-std::unique_ptr<BaseVideoFilter> _filter;
-ButtonProvider _buttons;
-bool _loaded = false;
+struct Console {
+	std::unique_ptr<Emulator> emu;
+	std::unique_ptr<BaseVideoFilter> filter;
+	ButtonProvider buttons;
+	bool loaded = false;
+};
 
 // Mesen's 2C02 palette. The core's UserPalette defaults to zeros, which the
 // UI normally fills; without it every pixel decodes as black.
@@ -70,96 +74,129 @@ constexpr uint32_t kNesPalette[64] = {
 	0xFFE4E594, 0xFFCFEF96, 0xFFBDF4AB, 0xFFB3F3CC, 0xFFB5EBF2, 0xFFB8B8B8, 0xFF000000, 0xFF000000,
 };
 
-void EnsureFilter() {
-	if(_filter || !_emu) {
+Console* AsConsole(void* handle) {
+	return static_cast<Console*>(handle);
+}
+
+void EnsureFilter(Console* console) {
+	if(console->filter || !console->emu) {
 		return;
 	}
-	_filter.reset(_emu->GetVideoFilter(true));
+	console->filter.reset(console->emu->GetVideoFilter(true));
 	FrameInfo info = {};
 	info.Width = 256;
 	info.Height = 240;
-	_filter->SetBaseFrameInfo(info);
+	console->filter->SetBaseFrameInfo(info);
+}
+
+void Shutdown(Console* console) {
+	if(!console || !console->emu) {
+		return;
+	}
+	console->emu->UnregisterInputProvider(&console->buttons);
+	console->emu->GetVideoDecoder()->StopThread();
+	console->emu->GetVideoRenderer()->StopThread();
+	console->emu->Release();
+	console->filter.reset();
+	console->emu.reset();
+	console->loaded = false;
 }
 
 } // namespace
 
 extern "C" {
 
-DllExport bool __stdcall HeadlessLoad(const char* romPath, const char* homeFolder) {
+DllExport void* __stdcall HeadlessCreate(const char* romPath, const char* homeFolder) {
+	auto console = std::unique_ptr<Console>(new Console());
 	try {
-		if(_emu) {
-			_emu->UnregisterInputProvider(&_buttons);
-			_emu->Release();
-			_emu.reset();
-			_filter.reset();
-			_loaded = false;
-		}
-		_emu.reset(new Emulator());
+		console->emu.reset(new Emulator());
+		// FolderUtilities keeps one process-wide home. Parallel consoles share it.
 		if(homeFolder && homeFolder[0]) {
 			FolderUtilities::SetHomeFolder(homeFolder);
 		}
-		_emu->Initialize(false);
-		EmuSettings* settings = _emu->GetSettings();
+		console->emu->Initialize(false);
+		EmuSettings* settings = console->emu->GetSettings();
 		settings->GetPreferences().RewindBufferSize = 0;
 		settings->GetPreferences().AutoSaveStateDelay = 0;
 		settings->GetPreferences().DisableOsd = true;
 		settings->GetEmulationConfig().EmulationSpeed = 0;
 		// stopRom=false loads the cartridge without starting Emulator::Run.
 		// A second thread inside Run() would execute the CPU alongside Step.
-		if(!_emu->LoadRom((VirtualFile)romPath, VirtualFile(), false)) {
-			std::fprintf(stderr, "HeadlessLoad: Mesen could not load %s\n", romPath);
-			return false;
+		if(!console->emu->LoadRom((VirtualFile)romPath, VirtualFile(), false)) {
+			std::fprintf(stderr, "HeadlessCreate: Mesen could not load %s\n", romPath);
+			Shutdown(console.get());
+			return nullptr;
 		}
-		_emu->GetVideoDecoder()->StopThread();
-		_emu->GetVideoRenderer()->StopThread();
-		_emu->RegisterInputProvider(&_buttons);
-		std::memcpy(_emu->GetSettings()->GetNesConfig().UserPalette, kNesPalette, sizeof(kNesPalette));
-		EnsureFilter();
-		_loaded = true;
-		return true;
+		console->emu->GetVideoDecoder()->StopThread();
+		console->emu->GetVideoRenderer()->StopThread();
+		console->emu->RegisterInputProvider(&console->buttons);
+		std::memcpy(console->emu->GetSettings()->GetNesConfig().UserPalette, kNesPalette, sizeof(kNesPalette));
+		EnsureFilter(console.get());
+		console->loaded = true;
+		return console.release();
 	} catch(const std::exception& ex) {
-		std::fprintf(stderr, "HeadlessLoad: %s\n", ex.what());
-		return false;
+		std::fprintf(stderr, "HeadlessCreate: %s\n", ex.what());
+		Shutdown(console.get());
+		return nullptr;
 	} catch(...) {
-		std::fprintf(stderr, "HeadlessLoad: unknown error\n");
-		return false;
+		std::fprintf(stderr, "HeadlessCreate: unknown error\n");
+		Shutdown(console.get());
+		return nullptr;
 	}
 }
 
-DllExport void __stdcall HeadlessSetButtons(uint8_t report) {
-	_buttons.Report.store(report);
+DllExport void __stdcall HeadlessDestroy(void* handle) {
+	Console* console = AsConsole(handle);
+	if(!console) {
+		return;
+	}
+	try {
+		Shutdown(console);
+	} catch(...) {
+	}
+	delete console;
 }
 
-DllExport bool __stdcall HeadlessStep(void) {
-	if(!_loaded || !_emu) {
+DllExport void __stdcall HeadlessSetButtons(void* handle, uint8_t report) {
+	Console* console = AsConsole(handle);
+	if(console) {
+		console->buttons.Report.store(report);
+	}
+}
+
+DllExport bool __stdcall HeadlessStep(void* handle) {
+	Console* console = AsConsole(handle);
+	if(!console || !console->loaded || !console->emu) {
 		return false;
 	}
 	try {
-		std::shared_ptr<IConsole> console = _emu->GetConsole();
-		if(!console) {
+		std::shared_ptr<IConsole> machine = console->emu->GetConsole();
+		if(!machine) {
 			return false;
 		}
-		console->RunFrame();
+		// One frame. The PPU samples the latched report on the input scanline
+		// and RunFrame returns. There is no callback into the policy.
+		machine->RunFrame();
 		return true;
 	} catch(const std::exception& ex) {
 		std::fprintf(stderr, "HeadlessStep: %s\n", ex.what());
 		return false;
 	} catch(...) {
-		std::fprintf(stderr, "HeadlessStep: unknown error\n");
 		return false;
 	}
 }
 
-DllExport bool __stdcall HeadlessCopyFrame(uint8_t* rgb, int32_t capacity, int32_t* width, int32_t* height) {
-	if(!_loaded || !_emu || !_filter || !rgb || !width || !height) {
+DllExport bool __stdcall HeadlessCopyFrame(void* handle, uint8_t* rgb, int32_t capacity, int32_t* width, int32_t* height) {
+	Console* console = AsConsole(handle);
+	if(!console || !console->loaded || !console->emu || !console->filter || !rgb || !width || !height) {
 		return false;
 	}
 	try {
-		PpuFrameInfo frame = _emu->GetPpuFrame();
+		PpuFrameInfo frame = console->emu->GetPpuFrame();
 		if(!frame.FrameBuffer || frame.Width == 0 || frame.Height == 0) {
 			return false;
 		}
-		FrameInfo info = _filter->SendFrame(
+		FrameInfo info = console->filter->SendFrame(
 			(uint16_t*)frame.FrameBuffer,
 			frame.FrameCount,
 			0,
@@ -173,7 +210,7 @@ DllExport bool __stdcall HeadlessCopyFrame(uint8_t* rgb, int32_t capacity, int32
 		if(pixels < 0 || pixels > capacity) {
 			return false;
 		}
-		const uint32_t* argb = _filter->GetOutputBuffer();
+		const uint32_t* argb = console->filter->GetOutputBuffer();
 		if(!argb) {
 			return false;
 		}
@@ -194,11 +231,12 @@ DllExport bool __stdcall HeadlessCopyFrame(uint8_t* rgb, int32_t capacity, int32
 	}
 }
 
-DllExport uint8_t __stdcall HeadlessReadRam(uint16_t address) {
-	if(!_loaded || !_emu) {
+DllExport uint8_t __stdcall HeadlessReadRam(void* handle, uint16_t address) {
+	Console* console = AsConsole(handle);
+	if(!console || !console->loaded || !console->emu) {
 		return 0;
 	}
-	ConsoleMemoryInfo ram = _emu->GetMemory(MemoryType::NesInternalRam);
+	ConsoleMemoryInfo ram = console->emu->GetMemory(MemoryType::NesInternalRam);
 	uint32_t index = (uint32_t)address & 0x07FFu;
 	if(!ram.Memory || index >= ram.Size) {
 		return 0;
@@ -206,21 +244,11 @@ DllExport uint8_t __stdcall HeadlessReadRam(uint16_t address) {
 	return ((uint8_t*)ram.Memory)[index];
 }
 
-DllExport void __stdcall HeadlessReset(void) {
-	if(_loaded && _emu) {
-		_emu->Reset();
+DllExport void __stdcall HeadlessReset(void* handle) {
+	Console* console = AsConsole(handle);
+	if(console && console->loaded && console->emu) {
+		console->emu->Reset();
 	}
-}
-
-DllExport void __stdcall HeadlessRelease(void) {
-	if(!_emu) {
-		return;
-	}
-	_emu->UnregisterInputProvider(&_buttons);
-	_emu->Release();
-	_filter.reset();
-	_emu.reset();
-	_loaded = false;
 }
 
 }

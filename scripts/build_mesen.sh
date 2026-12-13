@@ -54,6 +54,47 @@ JOBS="${JOBS:-2}"
 # Static libstdc++ collides with PyTorch's copy and corrupts the heap.
 make -C "$MESEN" -j"$JOBS" core LTO=false DEBUG="${DEBUG:-1}" USE_GCC="${USE_GCC:-true}" STATICLINK=false
 
+# The makefile names the artifact from uname: obj.linux-x64/MesenCore.so,
+# obj.osx-arm64/MesenCore.dylib, and so on.
+os=$(uname -s)
+mach=$(uname -m)
+case "$os" in
+  Linux) mesenos=linux; shared=MesenCore.so ;;
+  Darwin) mesenos=osx; shared=MesenCore.dylib ;;
+  *)
+    echo "Unsupported OS for the Mesen core: $os" >&2
+    exit 1
+    ;;
+esac
+case "$mach" in
+  x86_64 | i386 | i686) arch=x64 ;;
+  aarch64 | arm64 | arm*) arch=arm64 ;;
+  *)
+    echo "Unsupported CPU for the Mesen core: $mach" >&2
+    exit 1
+    ;;
+esac
+
+src="$MESEN/InteropDLL/obj.${mesenos}-${arch}/$shared"
+if [ ! -f "$src" ]; then
+  found=""
+  for candidate in "$MESEN"/InteropDLL/obj.*/MesenCore.so "$MESEN"/InteropDLL/obj.*/MesenCore.dylib; do
+    if [ -f "$candidate" ]; then
+      if [ -n "$found" ]; then
+        echo "Expected $src, and more than one Mesen core was built." >&2
+        exit 1
+      fi
+      found=$candidate
+    fi
+  done
+  if [ -z "$found" ]; then
+    echo "Mesen core was not produced at $src" >&2
+    exit 1
+  fi
+  src=$found
+  shared=$(basename "$src")
+fi
+
 mkdir -p "$DEST"
-cp "$MESEN/InteropDLL/obj.linux-x64/MesenCore.so" "$DEST/MesenCore.so"
-echo "Built $DEST/MesenCore.so"
+cp "$src" "$DEST/$shared"
+echo "Built $DEST/$shared"

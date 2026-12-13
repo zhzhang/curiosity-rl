@@ -5,6 +5,7 @@ description = "DreamerV3 world-model networks in PyTorch"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "modal>=1.7.0",
     "numpy>=1.26",
     "torch>=2.4",
 ]

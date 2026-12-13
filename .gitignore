@@ -227,3 +227,6 @@ __marimo__/
 *.NES
 *.fds
 .mesen/
+
+# Local Modal skill docs. Installed for the agent, not part of the project.
+.agents/
